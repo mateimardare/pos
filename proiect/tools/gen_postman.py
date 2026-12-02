@@ -1,7 +1,8 @@
 """Generate a Postman collection + environment from the app's OpenAPI schema.
 
     python -m tools.gen_postman            # writes postman/*.json
-Import both files in Postman, select the "Cluster Manager (local)" environment, run
+Import both files in Postman, select the "Cluster Manager (local)" environment and paste tokens from the
+Identity service (python -m tools.mint_token USER PASSWORD) into admin_token / maintainer_token, run
 "Auth > Use admin" or "Auth > Use maintainer", then use any request.
 Ids returned by POST requests are stored automatically in {{computer_id}}, {{cluster_id}}, ...
 """
@@ -14,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.main import app  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postman")
-ID_VARS = {"computer_id", "cluster_id", "script_id", "execution_id", "request_id"}
+ID_VARS = {"computer_id", "cluster_id", "script_id", "execution_id", "request_id", "task_id"}
 CREATED = {"computers": "computer_id", "clusters": "cluster_id", "scripts": "script_id",
            "script-requests": "request_id", "executions": "execution_id"}
 SAMPLE = {
@@ -45,7 +46,12 @@ def sample_body(schema, spec):
     return body
 
 
-def folder_tests(tag, method, status_ok=(200, 201)):
+def folder_tests(tag, method, path_is_list=False):
+    if tag == "history" and method == "get" and path_is_list:
+        return ['const items = (pm.response.json()._embedded || {}).history || [];',
+                'if (items.length) pm.environment.set("task_id", items[0].id);']
+    if tag == "history" and method == "post":
+        return ['if (pm.response.code === 201) pm.environment.set("ws_uri", pm.response.json().uri);']
     var = CREATED.get(tag)
     if method == "post" and var:
         return [f'if ([201, 202].includes(pm.response.code)) pm.environment.set("{var}", pm.response.json().id);']
@@ -76,7 +82,7 @@ def build():
             elif "multipart/form-data" in rb or "text/plain" in rb or path.endswith("/content"):
                 req["header"].append({"key": "Content-Type", "value": "text/plain"})
                 req["body"] = {"mode": "raw", "raw": "echo \"hello from $(hostname)\"; whoami"}
-            lines = folder_tests(tag, method)
+            lines = folder_tests(tag, method, path.endswith("/history"))
             if lines:
                 item["event"] = [{"listen": "test", "script": {"type": "text/javascript", "exec": lines}}]
             folders.setdefault(tag, []).append(item)
@@ -89,7 +95,7 @@ def build():
          "event": [{"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
              'pm.environment.set("token", pm.environment.get("maintainer_token"));']}}]},
     ]}
-    order = ["root", "computers", "clusters", "scripts", "executions", "script-requests"]
+    order = ["root", "computers", "clusters", "scripts", "executions", "script-requests", "history"]
     items = [auth] + [{"name": t, "item": folders[t]} for t in order if t in folders]
     collection = {
         "info": {"name": "Cluster Manager", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
@@ -104,6 +110,7 @@ def build():
         {"key": "token", "value": admin, "type": "secret", "enabled": True},
         *[{"key": v, "value": "", "enabled": True} for v in sorted(ID_VARS)],
         {"key": "username", "value": "ana", "enabled": True},
+        {"key": "ws_uri", "value": "", "enabled": True},
     ]}
     os.makedirs(OUT, exist_ok=True)
     json.dump(collection, open(os.path.join(OUT, "cluster-manager.postman_collection.json"), "w"), indent=2)

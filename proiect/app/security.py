@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from . import idm
 
-bearer_scheme = HTTPBearer(auto_error=False, description="JWT issued by the Auth service")
+bearer_scheme = HTTPBearer(auto_error=False, description="Token issued by the Identity service (validated over gRPC)")
 
 
 class Role(str, Enum):

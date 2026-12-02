@@ -14,19 +14,50 @@ services:
       - ./deploy/mongo-init:/docker-entrypoint-initdb.d:ro
     networks: [backend]
 
+  # Identity service (gRPC, as in Lab 2): issues tokens (Login) and validates them (ValidateToken)
+  idm-db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${IDM_DB_ROOT_PASSWORD}
+      MARIADB_DATABASE: idm
+      MARIADB_USER: idm_app
+      MARIADB_PASSWORD: ${IDM_DB_PASSWORD}
+    volumes:
+      - idm-data:/var/lib/mysql
+      - ./idm/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend]
+
+  idm:
+    build: ./idm
+    restart: unless-stopped
+    depends_on:
+      idm-db: {condition: service_healthy}
+    environment:
+      DB_HOST: idm-db
+      DB_PASSWORD: ${IDM_DB_PASSWORD}
+      JWT_SECRET: ${IDM_JWT_SECRET}
+      JWT_ISSUER: http://idm:50051
+      IDM_ADMIN_PASSWORD: ${IDM_ADMIN_PASSWORD}
+    ports: ["127.0.0.1:50051:50051"]     # so tools/mint_token.py can log in from the host
+    networks: [backend]
+
   api:
     build: .
-    depends_on: [mongo, runner]
+    depends_on: [mongo, runner, idm]
     environment: &svc-env
-      JWT_SECRET: ${JWT_SECRET}
       IPC_AUTHKEY: ${IPC_AUTHKEY}
       MONGO_URI: mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_APP_DB}?authSource=${MONGO_APP_DB}
       MONGO_DB: ${MONGO_APP_DB}
       SCRIPTS_DIR: /data/scripts
       IPC_HOST: runner
       IPC_PORT: "6000"
-      IDM_GRPC_ADDR: ${IDM_GRPC_ADDR:-host.docker.internal:50051}   # Lab 2 Identity service
-    extra_hosts: ["host.docker.internal:host-gateway"]
+      IDM_GRPC_ADDR: idm:50051
     ports: ["8000:8000"]
     volumes: [scripts:/data/scripts]
     networks: [backend]
@@ -64,6 +95,7 @@ secrets:
     file: ./secrets/id_ed25519
 
 volumes:
+  idm-data:
   mongo-data:
   scripts:
 

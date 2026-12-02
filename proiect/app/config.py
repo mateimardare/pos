@@ -13,10 +13,6 @@ class Settings:
     mongo_uri: str = field(default_factory=lambda: _env("MONGO_URI", "mongodb://localhost:27017"))
     mongo_db: str = field(default_factory=lambda: _env("MONGO_DB", "cluster_manager"))
 
-    # JWT tokens are issued by the separate Auth service; we only verify them.
-    jwt_secret: str = field(default_factory=lambda: _env("JWT_SECRET", "dev-secret-change-me-please-32-bytes-min"))
-    jwt_algorithm: str = "HS256"
-
     # Uploaded script files
     scripts_dir: str = field(default_factory=lambda: _env("SCRIPTS_DIR", "./data/scripts"))
     max_script_size: int = field(default_factory=lambda: int(_env("MAX_SCRIPT_SIZE", str(256 * 1024))))
