@@ -26,6 +26,10 @@ class Settings:
     ipc_port: int = field(default_factory=lambda: int(_env("IPC_PORT", "6000")))
     ipc_authkey: bytes = field(default_factory=lambda: _env("IPC_AUTHKEY", "dev-ipc-key").encode())
 
+    # Identity service (Lab 2, gRPC): validates the bearer tokens
+    idm_grpc_addr: str = field(default_factory=lambda: _env("IDM_GRPC_ADDR", "localhost:50051"))
+    idm_grpc_timeout: float = field(default_factory=lambda: float(_env("IDM_GRPC_TIMEOUT", "5")))
+
     # Runner (worker) settings
     runner_mode: str = field(default_factory=lambda: _env("RUNNER_MODE", "ssh"))  # ssh | dry-run
     runner_threads: int = field(default_factory=lambda: int(_env("RUNNER_THREADS", "4")))

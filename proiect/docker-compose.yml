@@ -25,6 +25,8 @@ services:
       SCRIPTS_DIR: /data/scripts
       IPC_HOST: runner
       IPC_PORT: "6000"
+      IDM_GRPC_ADDR: ${IDM_GRPC_ADDR:-host.docker.internal:50051}   # Lab 2 Identity service
+    extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["8000:8000"]
     volumes: [scripts:/data/scripts]
     networks: [backend]

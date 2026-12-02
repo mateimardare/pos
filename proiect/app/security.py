@@ -1,17 +1,16 @@
 """Authorization (FR-AUTH-02).
 
-Tokens are issued by the separate Authentication service (NFR-ARCH-01).
-This service only verifies them (shared HS256 secret) and enforces RBAC.
-Expected claims: sub (username), role ("admin" | "maintainer"), exp.
+Tokens are issued by the Identity service (Lab 2) and validated here through its gRPC
+`ValidateToken` call. This service only enforces RBAC on the returned claims:
+sub (the user's id in the Identity service), role ("administrator" | "maintainer").
 """
 from dataclasses import dataclass
 from enum import Enum
 
-import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .config import settings
+from . import idm
 
 bearer_scheme = HTTPBearer(auto_error=False, description="JWT issued by the Auth service")
 
@@ -36,22 +35,24 @@ def _unauthorized(detail: str) -> HTTPException:
                          headers={"WWW-Authenticate": "Bearer"})
 
 
-def get_principal(creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> Principal:
+# role names used by the Identity service -> roles of this service
+_ROLES = {"administrator": Role.ADMIN, "admin": Role.ADMIN, "maintainer": Role.MAINTAINER}
+
+
+async def get_principal(creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> Principal:
     if creds is None:
         raise _unauthorized("Missing bearer token")
     try:
-        payload = jwt.decode(creds.credentials, settings.jwt_secret,
-                             algorithms=[settings.jwt_algorithm],
-                             options={"require": ["sub", "role", "exp"]})
-    except jwt.ExpiredSignatureError:
-        raise _unauthorized("Token expired")
-    except jwt.PyJWTError:
+        sub, role_name = await idm.validate(creds.credentials)
+    except idm.InvalidToken:
         raise _unauthorized("Invalid token")
-    try:
-        role = Role(payload["role"])
-    except ValueError:
+    except idm.IdmUnavailable:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail="Identity service unavailable",
+                            headers={"Retry-After": "5"})
+    role = _ROLES.get(role_name)
+    if role is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Unknown role")
-    return Principal(username=str(payload["sub"]), role=role)
+    return Principal(username=sub, role=role)      # `username` holds the token's `sub` (user id)
 
 
 def require(*roles: Role):

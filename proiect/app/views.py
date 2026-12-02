@@ -210,30 +210,38 @@ def execution(doc: dict) -> dict:
 
 
 # ---------------------------------------------------------------- task history
-def task(doc: dict, username: Optional[str], script_name: Optional[str],
-         hostname: Optional[str] = None) -> dict:
+def task(doc: dict, username: Optional[str], script_name: Optional[str], target_name: Optional[str] = None,
+         with_results: bool = False, hostnames: Optional[dict] = None) -> dict:
+    """A task of the history (lab 4, Table 1). `results` only in the single-task representation."""
     tid = str(doc["_id"])
-    return {
+    tgt = doc["target"]
+    tgt_href = f"{BASE}/{'clusters' if tgt['type'] == 'cluster' else 'computers'}/{tgt['id']}"
+    out = {
         "id": tid,                                      # the job id
         "id_user": str(doc["id_user"]),
         "username": username,
         "id_script": str(doc["id_script"]),
         "script_name": script_name,
-        "id_computer": str(doc["id_computer"]) if doc.get("id_computer") else None,
-        "computer": hostname,
-        "id_cluster": str(doc["id_cluster"]) if doc.get("id_cluster") else None,   # only if a cluster was targeted
+        "target": {"id": str(tgt["id"]), "type": tgt["type"], "name": target_name},
         "date": _iso(doc.get("date")),
         "state": doc.get("state", "pending"),          # missing state == pending
-        "status": doc.get("status"),
+        "status": doc.get("status"),                    # succeeded | failed | partial, once finished
         "notification": doc.get("notification"),
         "_links": {
             "self": link(f"{BASE}/history/{tid}"),
             "parent": link(f"{BASE}/history"),
             "script": link(f"{BASE}/scripts/{doc['id_script']}"),
-            **({"computer": link(f"{BASE}/computers/{doc['id_computer']}")} if doc.get("id_computer") else {}),
-            **({"cluster": link(f"{BASE}/clusters/{doc['id_cluster']}")} if doc.get("id_cluster") else {}),
+            "target": link(tgt_href),
         },
     }
+    if with_results and "results" in doc:
+        hostnames = hostnames or {}
+        out["results"] = [{"id_comp": str(r["id_comp"]), "computer": hostnames.get(r["id_comp"]),
+                           "exit_code": r.get("exit_code"), "stdout": r.get("stdout", ""),
+                           "stderr": r.get("stderr", ""), "finished_at": _iso(r.get("finished_at")),
+                           "_links": {"computer": link(f"{BASE}/computers/{r['id_comp']}")}}
+                          for r in doc["results"]]
+    return out
 
 
 # ---------------------------------------------------------------- script requests

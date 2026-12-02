@@ -4,7 +4,7 @@ The **Cluster Management** web service of the distributed system described in La
 stations (computers), subgroups (clusters), and maintenance scripts. It also launches scripts
 asynchronously through a separate **runner** process, reached over IPC.
 
-Stack: Python 3.10+, FastAPI, MongoDB (motor/pymongo), paramiko (SSH), JWT for authorization.
+Stack: Python 3.10+, FastAPI, MongoDB (motor/pymongo), paramiko (SSH), gRPC (Identity service from Lab 2) for token validation.
 
 ```
 app/
@@ -14,12 +14,14 @@ app/
   schemas.py           Model: input DTOs + validation rules
   views.py             View: output DTOs with HATEOAS links (self, parent, actions)
   controllers/         Controller: computers, clusters, scripts, executions, script-requests
-  security.py          JWT verification + RBAC (admin / maintainer)
+  security.py          token validation (gRPC) + RBAC (admin / maintainer)
+  idm.py               gRPC client of the Lab 2 Identity service (ValidateToken)
+  proto/               idm.proto + generated stubs
   scope.py             what a maintainer may see (stations of their assigned clusters)
   ipc/dispatcher.py    REST -> runner IPC client
   ipc/runner.py        runner process: SSH execution, results, station monitoring, notifications
 deploy/                Mongo users init script, station (sshd) image
-tools/                 mint_token.py (dev JWTs), gen_keys.sh (runner SSH keys)
+tools/                 mint_token.py (Login via gRPC -> token), gen_keys.sh (runner SSH keys)
 tests/                 API tests on an in-memory MongoDB
 ```
 
@@ -40,8 +42,7 @@ The stack also starts a secured MongoDB (`--auth` and the lab's users), the runn
 pip install -r requirements-dev.txt
 uvicorn app.main:app --reload                       # terminal 1
 RUNNER_MODE=dry-run python -m app.ipc.runner        # terminal 2 (pretends to run scripts)
-python -m tools.mint_token admin admin              # paste into Postman as Bearer token
-python -m tools.mint_token ana maintainer
+python -m tools.mint_token USER PASSWORD             # token from the Lab 2 Identity service (must be running)
 pytest -q
 ```
 
@@ -50,9 +51,10 @@ whole collection. Set the auth type to *Bearer Token*.
 
 ## Authorization
 
-JWTs are issued by the separate **Auth service** (NFR-ARCH-01). This service only verifies them,
-using the shared `JWT_SECRET` (HS256), and reads the `sub` and `role` claims (`admin` / `maintainer`).
-Until the Auth service exists, `tools/mint_token.py` issues tokens.
+Tokens are issued by the **Identity service** (Lab 2). Every route sends the bearer token to its gRPC
+`ValidateToken` (`IDM_GRPC_ADDR`, default `localhost:50051`): invalid/missing -> **401**, service down -> **503**,
+wrong role -> **403**. The returned claims are `sub` (the user's uid) and `role` (`administrator` / `maintainer`).
+`sub` is what identifies a maintainer everywhere (cluster assignments, `requested_by`, `users.id_user_grpc`).
 
 | Action | Admin | Maintainer |
 |---|---|---|
@@ -112,24 +114,30 @@ Links use the `{"href": ..., "type": "POST"}` form from the lab.
 
 
 ## Job Status Service (task history + WebSocket)
-The runner keeps one `task_history` document per execution and station (`id_user`, `id_script`,
-`id_computer`, `id_cluster` if a cluster was targeted, `date`, `state` pending/active/finished, `status`
-message, `notification`). The REST side is read-only:
+The `tasks` collection (lab 4, Table 1) holds one document per run; a cluster run is a single document:
+`id_user`, `id_script`, `target {id, type: computer|cluster}`, `date`, `state` (pending/active/finished),
+`status` (succeeded/failed/partial, once finished), `results` and `notification`. The runner creates the
+task (`pending`, `notification=false`) and updates it: `active` when the first station starts, `finished`
+when the last one reports. Each station adds `{id_comp, exit_code, stdout, stderr, finished_at}` to
+`results` (output truncated to 64 KB); `status` is `succeeded` if every exit code is 0, `failed` if none
+is, `partial` otherwise. Runs on "all my stations" get one task per station.
+The REST side is read-only:
 
 | Route | Who | Purpose |
 |---|---|---|
-| `GET /history`, `GET /history/{id}` | admin: all tasks; maintainer: own | filters `state`, `scriptId`, `computerId`, `clusterId`, `notification`, `since` |
+| `GET /history` | admin: all tasks; maintainer: own | filters `state`, `status`, `userId`, `scriptId`, `computerId`, `clusterId`, `notification`, `since`; no `results` |
+| `GET /history/{id}` | admin: any; maintainer: own (**403** for another user's, 404 if unknown) | includes `results` |
 | `POST /history/notifications` | maintainer | starts a session; returns a one-time `uri` (valid `WS_SESSION_TTL`=60 s) |
 | `GET /history/notifications/{token}` | the holder of the token | WebSocket upgrade |
 
 Over the WebSocket the service polls every `WS_POLL_INTERVAL` seconds (default 2) and sends each task
 **once**, when it is `finished` and its `notification` is false or missing, then sets it to true:
-`{"event": "task.finished", "task": {...}}`. Admins cannot open a stream (it would consume the
+`{"event": "task.finished", "task": {...}}` (status and `self` link, never the script output). Admins cannot open a stream (it would consume the
 notifications of the maintainers who requested the tasks); they use `GET /history`.
 
 ```bash
 python -m tools.seed_history --count 60                 # mock tasks (docker: docker compose exec api python -m tools.seed_history)
-python -m tools.ws_client ana                           # demo client: session + WebSocket, prints notifications
+python -m tools.ws_client ana PASSWORD                         # demo client: session + WebSocket, prints notifications
 ```
 
 Keep the IPC port on the internal network only, and keep `IPC_AUTHKEY` secret.

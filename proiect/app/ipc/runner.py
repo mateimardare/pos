@@ -5,8 +5,9 @@ Run with:  python -m app.ipc.runner
 * Listens on IPC_HOST:IPC_PORT (multiprocessing.connection, HMAC-authenticated with IPC_AUTHKEY).
 * For every job it loads the execution document, runs the script on each target station over
   SSH using key authentication only (NFR-SEC-01), and writes per-station results back to MongoDB.
-* It also keeps the `task_history` collection (Job Status Service): one document per execution and
-  station, moving pending -> active -> finished, with notification=false after every change.
+* It also keeps the `tasks` collection (Job Status Service, lab 4 Table 1): one document per run
+  (a cluster run is a single document), moving pending -> active -> finished with notification=false
+  after every state change, and filling `results` (one element per station) as stations finish.
 * A monitor thread probes every station's SSH port periodically and updates its status (FR-CLUST-03).
 * When an execution finishes, the Notification service is called if NOTIFY_URL is set (FR-ASYNC-03).
 """
@@ -106,14 +107,6 @@ class SSHExecutor:
             client.close()
 
 
-def _summary(update: dict) -> str:
-    """The completion message stored in task_history.status."""
-    kind = update["status"]
-    if kind in ("succeeded", "failed"):
-        return f"{'Completed successfully' if kind == 'succeeded' else 'Failed'} (exit code {update['exit_code']})"
-    return f"{kind.capitalize()}: {update.get('stderr', '')}".strip()
-
-
 def _clip(data: bytes) -> str:
     text = bytes(data[:MAX_OUTPUT]).decode("utf-8", errors="replace")
     return text + ("\n...[output truncated]" if len(data) > MAX_OUTPUT else "")
@@ -130,38 +123,68 @@ class Runner:
         try:
             self._create_tasks(ObjectId(execution_id))      # visible as `pending` right away
         except Exception:
-            log.exception("could not create task_history for %s", execution_id)
+            log.exception("could not create tasks for %s", execution_id)
         self.pool.submit(self._safe_process, execution_id)
 
-    # ------------------------------------------------------------ task_history (Job Status Service)
-    def _user_id(self, username: str):
-        # users come from the Auth service's tokens; make sure a document exists to reference
-        self.db.users.update_one({"username": username}, {"$setOnInsert": {"role": "maintainer"}}, upsert=True)
-        return self.db.users.find_one({"username": username}, {"_id": 1})["_id"]
+    # ------------------------------------------------------------ tasks (Job Status Service)
+    def _user_id(self, grpc_id: str):
+        # `requested_by` is the token `sub` (the Identity service's user id): users.id_user_grpc
+        self.db.users.update_one({"id_user_grpc": grpc_id},
+                                 {"$setOnInsert": {"username": grpc_id, "role": "maintainer"}}, upsert=True)
+        return self.db.users.find_one({"id_user_grpc": grpc_id}, {"_id": 1})["_id"]
 
     def _create_tasks(self, eid: ObjectId) -> None:
+        """One task per run: a computer, or a whole cluster. 'All my stations' runs get one task per station."""
         ex = self.db.executions.find_one({"_id": eid})
         if ex is None or ex.get("status") != "queued":
             return
         user_id = self._user_id(ex.get("requested_by", "unknown"))
         target = ex.get("target", {})
-        cluster = ObjectId(target["id"]) if target.get("type") == "cluster" and target.get("id") else None
-        for r in ex["results"]:
-            base = {"id_user": user_id, "id_script": ex["script_id"], "id_computer": r["computer_id"],
-                    "id_execution": eid}
-            if cluster:
-                base["id_cluster"] = cluster
-            self.db.task_history.update_one(
-                {"id_execution": eid, "id_computer": r["computer_id"]},
-                {"$setOnInsert": {**base, "date": utcnow(), "state": "pending", "notification": False}},
+        comp_ids = [r["computer_id"] for r in ex["results"]]
+        if target.get("type") in ("computer", "cluster") and target.get("id"):
+            groups = [({"id": ObjectId(target["id"]), "type": target["type"]}, comp_ids)]
+        else:
+            groups = [({"id": c, "type": "computer"}, [c]) for c in comp_ids]
+        for tgt, ids in groups:
+            self.db.tasks.update_one(
+                {"id_execution": eid, "target.id": tgt["id"]},
+                {"$setOnInsert": {"id_user": user_id, "id_script": ex["script_id"], "target": tgt,
+                                  "id_execution": eid, "id_computers": ids, "date": utcnow(),
+                                  "state": "pending", "notification": False}},
                 upsert=True)
 
-    def _task(self, eid, computer_id, state: str, status: str | None = None) -> None:
+    def _set_state(self, flt: dict, state: str, **extra) -> None:
         """Record a state change; notification=false means 'not yet transmitted to the user'."""
-        upd = {"state": state, "date": utcnow(), "notification": False}
-        if status is not None:
-            upd["status"] = status
-        self.db.task_history.update_one({"id_execution": eid, "id_computer": computer_id}, {"$set": upd})
+        self.db.tasks.update_many({**flt, "state": {"$ne": state}},
+                                  {"$set": {"state": state, "date": utcnow(), "notification": False, **extra}})
+
+    def _task_started(self, eid, computer_id) -> None:
+        self._set_state({"id_execution": eid, "id_computers": computer_id}, "active")
+
+    def _add_result(self, eid, computer_id, exit_code, stdout: str = "", stderr: str = "") -> None:
+        """Append the station's result; the station that completes the task also finishes it."""
+        from pymongo import ReturnDocument
+        task = self.db.tasks.find_one_and_update(
+            {"id_execution": eid, "id_computers": computer_id},
+            {"$push": {"results": {"id_comp": computer_id, "exit_code": exit_code, "stdout": stdout,
+                                   "stderr": stderr, "finished_at": utcnow()}}},
+            return_document=ReturnDocument.AFTER)
+        if task and len(task["results"]) >= len(task["id_computers"]):
+            codes = [r["exit_code"] for r in task["results"]]
+            ok = codes.count(0)
+            status = "succeeded" if ok == len(codes) else ("failed" if ok == 0 else "partial")
+            self._set_state({"_id": task["_id"]}, "finished", status=status)
+
+    def _fail_tasks(self, eid, reason: str) -> None:
+        """Close every task of the execution that is not finished yet (script gone, crash, restart)."""
+        for task in self.db.tasks.find({"id_execution": eid, "state": {"$ne": "finished"}}):
+            done = {r["id_comp"] for r in task.get("results", [])}
+            missing = [{"id_comp": c, "exit_code": None, "stdout": "", "stderr": reason, "finished_at": utcnow()}
+                       for c in task["id_computers"] if c not in done]
+            if missing:
+                self.db.tasks.update_one({"_id": task["_id"]}, {"$push": {"results": {"$each": missing}}})
+            codes = [r["exit_code"] for r in task.get("results", [])]
+            self._set_state({"_id": task["_id"]}, "finished", status="partial" if 0 in codes else "failed")
 
     def _safe_process(self, execution_id: str) -> None:
         try:
@@ -171,9 +194,7 @@ class Runner:
             self.db.executions.update_one({"_id": ObjectId(execution_id), "status": {"$in": ["queued", "running"]}},
                                           {"$set": {"status": "failed", "error": "internal runner error",
                                                     "finished_at": utcnow()}})
-            self.db.task_history.update_many({"id_execution": ObjectId(execution_id), "state": {"$ne": "finished"}},
-                                             {"$set": {"state": "finished", "status": "Failed: internal runner error",
-                                                       "date": utcnow(), "notification": False}})
+            self._fail_tasks(ObjectId(execution_id), "internal runner error")
 
     def process(self, eid: ObjectId) -> None:
         ex = self.db.executions.find_one_and_update(
@@ -182,8 +203,7 @@ class Runner:
             return  # unknown, or already taken
         script = self.db.scripts.find_one({"_id": ex["script_id"]})
         if script is None or not script.get("storage_path") or not Path(script["storage_path"]).is_file():
-            for r in ex["results"]:
-                self._task(eid, r["computer_id"], "finished", "Failed: script or its content no longer exists")
+            self._fail_tasks(eid, "script or its content no longer exists")
             self._finish(ex, "failed", "script or its content no longer exists")
             return
         text = Path(script["storage_path"]).read_text("utf-8")
@@ -194,7 +214,7 @@ class Runner:
             prefix = f"results.{idx}"
             self.db.executions.update_one({"_id": eid}, {"$set": {f"{prefix}.status": "running",
                                                                    f"{prefix}.started_at": utcnow()}})
-            self._task(eid, r["computer_id"], "active")
+            self._task_started(eid, r["computer_id"])
             computer = self.db.computers.find_one({"_id": r["computer_id"]})
             update = {}
             if computer is None:
@@ -212,7 +232,8 @@ class Runner:
                     update = {"status": "timeout", "stderr": str(exc)}
             update["finished_at"] = utcnow()
             self.db.executions.update_one({"_id": eid}, {"$set": {f"{prefix}.{k}": v for k, v in update.items()}})
-            self._task(eid, r["computer_id"], "finished", _summary(update))
+            self._add_result(eid, r["computer_id"], update.get("exit_code"), update.get("stdout", ""),
+                             update.get("stderr", ""))
             return update["status"]
 
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix=f"ex-{eid}") as inner:
@@ -250,9 +271,7 @@ class Runner:
     def recover(self) -> None:
         """Jobs interrupted by a runner restart."""
         for ex in self.db.executions.find({"status": "running"}, {"_id": 1}):
-            self.db.task_history.update_many({"id_execution": ex["_id"], "state": {"$ne": "finished"}},
-                                             {"$set": {"state": "finished", "status": "Failed: runner restarted",
-                                                       "date": utcnow(), "notification": False}})
+            self._fail_tasks(ex["_id"], "runner restarted")
         self.db.executions.update_many({"status": "running"}, {"$set": {
             "status": "failed", "error": "runner restarted during execution", "finished_at": utcnow()}})
         for ex in self.db.executions.find({"status": "queued"}, {"_id": 1}):

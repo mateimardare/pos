@@ -5,3 +5,5 @@ pymongo>=4.8
 pyjwt>=2.8
 python-multipart>=0.0.9
 paramiko>=3.4
+grpcio
+grpcio-tools

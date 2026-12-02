@@ -13,12 +13,23 @@ os.environ.setdefault("WS_POLL_INTERVAL", "0.05")
 from app import db as dbmod  # noqa: E402
 from app.ipc import dispatcher  # noqa: E402
 from app.main import app  # noqa: E402
-from tools.mint_token import mint  # noqa: E402
+from app import idm  # noqa: E402
 
 B = "/api/manager"
-ADMIN = {"Authorization": f"Bearer {mint('admin', 'admin')}"}
-ANA = {"Authorization": f"Bearer {mint('ana', 'maintainer')}"}
-BOB = {"Authorization": f"Bearer {mint('bob', 'maintainer')}"}
+# fake Identity service: token -> (sub, role); the real one is a gRPC call (app.idm.validate)
+TOKENS = {"t-admin": ("admin", "administrator"), "t-ana": ("ana", "maintainer"), "t-bob": ("bob", "maintainer")}
+ADMIN = {"Authorization": "Bearer t-admin"}
+ANA = {"Authorization": "Bearer t-ana"}
+BOB = {"Authorization": "Bearer t-bob"}
+
+
+@pytest.fixture(autouse=True)
+def fake_idm(monkeypatch):
+    async def validate(token):
+        if token not in TOKENS:
+            raise idm.InvalidToken("Token invalid.")
+        return TOKENS[token]
+    monkeypatch.setattr(idm, "validate", validate)
 
 
 @pytest.fixture()
@@ -53,6 +64,13 @@ def test_auth_required_and_roles(client):
     assert client.get(f"{B}/computers", headers={"Authorization": "Bearer junk"}).status_code == 401
     r = client.post(f"{B}/computers", json={"hostname": "x", "ip_address": "10.0.0.1"}, headers=ANA)
     assert r.status_code == 403
+
+
+def test_identity_service_down_gives_503(client, monkeypatch):
+    async def down(token):
+        raise idm.IdmUnavailable("UNAVAILABLE")
+    monkeypatch.setattr(idm, "validate", down)
+    assert client.get(f"{B}/computers", headers=ADMIN).status_code == 503
 
 
 def test_openapi_json_is_public(client):
@@ -257,14 +275,19 @@ def seed_history(c):
 
     async def go():
         db = dbmod.init_database()
-        ana = (await db.users.insert_one({"username": "ana", "role": "maintainer"})).inserted_id
-        bob = (await db.users.insert_one({"username": "bob", "role": "maintainer"})).inserted_id
+        ana = (await db.users.insert_one({"username": "ana", "id_user_grpc": "ana", "role": "maintainer"})).inserted_id
+        bob = (await db.users.insert_one({"username": "bob", "id_user_grpc": "bob", "role": "maintainer"})).inserted_id
         s = (await db.scripts.insert_one({"name": "hist-script"})).inserted_id
+        pc = (await db.computers.insert_one({"hostname": "hist-pc"})).inserted_id
         t = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        await db.task_history.insert_many([
-            {"id_user": ana, "id_script": s, "date": t, "state": "finished", "status": "ok", "notification": True},
-            {"id_user": ana, "id_script": s, "date": t + timedelta(hours=1), "state": "active"},
-            {"id_user": bob, "id_script": s},                     # no state/date -> pending
+        tgt = {"id": pc, "type": "computer"}
+        res = [{"id_comp": pc, "exit_code": 0, "stdout": "hello\n", "stderr": "", "finished_at": t}]
+        await db.tasks.insert_many([
+            {"id_user": ana, "id_script": s, "target": tgt, "id_computers": [pc], "date": t, "state": "finished",
+             "status": "succeeded", "results": res, "notification": True},
+            {"id_user": ana, "id_script": s, "target": tgt, "id_computers": [pc], "date": t + timedelta(hours=1),
+             "state": "active"},
+            {"id_user": bob, "id_script": s, "target": tgt, "id_computers": [pc]},   # no state/date -> pending
         ])
     asyncio.run(go())
 
@@ -276,11 +299,22 @@ def test_history_is_read_only_and_scoped(client):
     items = admin.json()["_embedded"]["history"]
     assert items[0]["date"] > items[1]["date"] and items[0]["username"] == "ana"
     assert items[2]["state"] == "pending" and items[2]["script_name"] == "hist-script"
+    assert items[0]["target"]["type"] == "computer" and items[0]["target"]["name"] == "hist-pc"
+    assert all("results" not in i for i in items)                 # lists never carry the output
     # a maintainer only sees their own tasks
     assert client.get(f"{B}/history", headers=ANA).json()["page"]["total_items"] == 2
     bob_task = client.get(f"{B}/history", headers=BOB).json()["_embedded"]["history"][0]
-    assert client.get(bob_task["_links"]["self"]["href"], headers=ANA).status_code == 404
+    assert client.get(bob_task["_links"]["self"]["href"], headers=ANA).status_code == 403   # someone else's task
     assert client.get(bob_task["_links"]["self"]["href"], headers=BOB).status_code == 200
+    assert client.get(f"{B}/history/64b64b64b64b64b64b64b64b", headers=ANA).status_code == 404
+    assert client.get(f"{B}/history?userId={bob_task['id_user']}", headers=ANA).status_code == 403
+    assert client.get(f"{B}/history?userId={bob_task['id_user']}", headers=ADMIN).json()["page"]["total_items"] == 1
+    # one task: results (exit code, stdout, stderr per station) are included
+    done = client.get(f"{B}/history?state=finished", headers=ANA).json()["_embedded"]["history"][0]
+    one = client.get(done["_links"]["self"]["href"], headers=ANA).json()
+    assert one["status"] == "succeeded" and one["results"][0]["exit_code"] == 0
+    assert one["results"][0]["stdout"] == "hello\n" and one["results"][0]["computer"] == "hist-pc"
+    assert client.get(f"{B}/history?status=partial", headers=ADMIN).json()["page"]["total_items"] == 0
     # filters
     assert client.get(f"{B}/history?state=pending", headers=ADMIN).json()["page"]["total_items"] == 1
     assert client.get(f"{B}/history?notification=true", headers=ADMIN).json()["page"]["total_items"] == 1
@@ -298,17 +332,18 @@ def _insert(c, docs, **ids):
     async def go():
         db = dbmod.init_database()
         if "ana" not in ids:
-            ids["ana"] = (await db.users.insert_one({"username": "ana", "role": "maintainer"})).inserted_id
-            ids["bob"] = (await db.users.insert_one({"username": "bob", "role": "maintainer"})).inserted_id
+            ids["ana"] = (await db.users.insert_one({"username": "ana", "id_user_grpc": "ana", "role": "maintainer"})).inserted_id
+            ids["bob"] = (await db.users.insert_one({"username": "bob", "id_user_grpc": "bob", "role": "maintainer"})).inserted_id
             ids["script"] = (await db.scripts.insert_one({"name": "ws-script"})).inserted_id
             ids["pc"] = (await db.computers.insert_one({"hostname": "ws-pc"})).inserted_id
-        await db.task_history.insert_many([{**d(ids)} for d in docs])
+        await db.tasks.insert_many([{**d(ids)} for d in docs])
     asyncio.run(go())
     return ids
 
 
 def _task(user, state, **extra):
-    return lambda ids: {"id_user": ids[user], "id_script": ids["script"], "id_computer": ids["pc"],
+    return lambda ids: {"id_user": ids[user], "id_script": ids["script"],
+                        "target": {"id": ids["pc"], "type": "computer"}, "id_computers": [ids["pc"]],
                         "state": state, **extra}
 
 
@@ -330,7 +365,8 @@ def test_notification_session_and_websocket(client):
         got = sorted([ws.receive_json(), ws.receive_json()], key=lambda m: m["task"]["status"])
     assert [m["event"] for m in got] == ["task.finished"] * 2
     assert [m["task"]["status"] for m in got] == ["no flag", "ok"]
-    assert got[0]["task"]["username"] == "ana" and got[0]["task"]["computer"] == "ws-pc"
+    assert got[0]["task"]["username"] == "ana" and got[0]["task"]["target"]["name"] == "ws-pc"
+    assert "results" not in got[0]["task"] and got[0]["task"]["_links"]["self"]["href"].startswith(f"{B}/history/")
     # the session token is one-time
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect(path):
@@ -354,6 +390,7 @@ def test_runner_maintains_task_history(client):
     import asyncio
     from datetime import datetime
     import mongomock
+    from bson import ObjectId
     from app.ipc.runner import DryRunExecutor, Runner
 
     db = mongomock.MongoClient()["runner"]
@@ -369,13 +406,37 @@ def test_runner_maintains_task_history(client):
         "results": [{"computer_id": p, "hostname": h, "status": "pending"} for p, h in zip(pcs, "ab")]}).inserted_id
     runner = Runner(db, DryRunExecutor())
     runner._create_tasks(eid)
-    tasks = list(db.task_history.find())
-    assert len(tasks) == 2 and {t["state"] for t in tasks} == {"pending"}
-    assert all(t["notification"] is False and str(t["id_cluster"]) == cluster for t in tasks)
+    tasks = list(db.tasks.find())
+    # a cluster run is ONE task covering both stations
+    assert len(tasks) == 1 and tasks[0]["state"] == "pending" and tasks[0]["notification"] is False
+    assert tasks[0]["target"] == {"id": ObjectId(cluster), "type": "cluster"} and tasks[0]["id_computers"] == pcs
     runner._create_tasks(eid)                                     # idempotent (recovery resubmits)
-    assert db.task_history.count_documents({}) == 2
+    assert db.tasks.count_documents({}) == 1
     runner.process(eid)
-    tasks = list(db.task_history.find())
-    assert {t["state"] for t in tasks} == {"finished"}
-    assert all(t["status"].startswith("Completed successfully") and t["notification"] is False for t in tasks)
-    assert db.users.find_one({"_id": tasks[0]["id_user"]})["username"] == "ana"
+    task = db.tasks.find_one()
+    assert task["state"] == "finished" and task["status"] == "succeeded" and task["notification"] is False
+    assert {r["id_comp"] for r in task["results"]} == set(pcs)
+    assert all(r["exit_code"] == 0 and "dry-run" in r["stdout"] and r["stderr"] == "" for r in task["results"])
+    assert db.users.find_one({"_id": task["id_user"]})["username"] == "ana"
+
+    # partial: one station fails; failed: none succeeds; stations not run get exit_code None
+    class Flaky:
+        def run(self, computer, text, interpreter, args):
+            return (0 if computer["hostname"] == "a" else 3), "out", "err"
+    eid2 = db.executions.insert_one({
+        "script_id": sid, "script_name": "s", "target": {"type": "cluster", "id": cluster}, "arguments": [],
+        "requested_by": "ana", "status": "queued", "created_at": datetime.now(),
+        "results": [{"computer_id": p, "hostname": h, "status": "pending"} for p, h in zip(pcs, "ab")]}).inserted_id
+    r2 = Runner(db, Flaky())
+    r2._create_tasks(eid2)
+    r2.process(eid2)
+    assert db.tasks.find_one({"id_execution": eid2})["status"] == "partial"
+    # "all my stations" runs get one task per station
+    eid3 = db.executions.insert_one({
+        "script_id": sid, "script_name": "s", "target": {"type": "all-assigned", "id": None}, "arguments": [],
+        "requested_by": "ana", "status": "queued", "created_at": datetime.now(),
+        "results": [{"computer_id": p, "hostname": h, "status": "pending"} for p, h in zip(pcs, "ab")]}).inserted_id
+    r2._create_tasks(eid3)
+    assert db.tasks.count_documents({"id_execution": eid3}) == 2
+    r2._fail_tasks(eid3, "boom")
+    assert {t["status"] for t in db.tasks.find({"id_execution": eid3})} == {"failed"}

@@ -12,7 +12,6 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.main import app  # noqa: E402
-from tools.mint_token import mint  # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "postman")
 ID_VARS = {"computer_id", "cluster_id", "script_id", "execution_id", "request_id"}
@@ -97,7 +96,7 @@ def build():
         "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{token}}", "type": "string"}]},
         "item": items,
     }
-    admin, maint = mint("admin", "admin", 24 * 30), mint("ana", "maintainer", 24 * 30)
+    admin = maint = ""      # paste tokens from the Identity service: python -m tools.mint_token USER PASSWORD
     env = {"name": "Cluster Manager (local)", "_postman_variable_scope": "environment", "values": [
         {"key": "base_url", "value": "http://localhost:8000/api/manager", "enabled": True},
         {"key": "admin_token", "value": admin, "type": "secret", "enabled": True},

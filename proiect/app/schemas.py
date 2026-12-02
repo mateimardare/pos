@@ -26,6 +26,13 @@ class TaskState(str, Enum):
     finished = "finished"
 
 
+class TaskStatus(str, Enum):
+    """Final outcome of a finished task (lab 4, Table 1)."""
+    succeeded = "succeeded"
+    failed = "failed"
+    partial = "partial"
+
+
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
