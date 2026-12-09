@@ -12,15 +12,21 @@ class Settings:
     # MongoDB - the service connects with the readWrite user (see deploy/mongo-init)
     mongo_uri: str = field(default_factory=lambda: _env("MONGO_URI", "mongodb://localhost:27017"))
     mongo_db: str = field(default_factory=lambda: _env("MONGO_DB", "cluster_manager"))
+    # Multi-document transactions need a replica set (docker-compose runs a single-node one).
+    # MONGO_TRANSACTIONS=0 runs the same steps without a transaction (tests, standalone mongod).
+    mongo_transactions: bool = field(default_factory=lambda: _env("MONGO_TRANSACTIONS", "1") == "1")
 
     # Uploaded script files
     scripts_dir: str = field(default_factory=lambda: _env("SCRIPTS_DIR", "./data/scripts"))
     max_script_size: int = field(default_factory=lambda: int(_env("MAX_SCRIPT_SIZE", str(256 * 1024))))
 
-    # IPC channel between the REST service and the script runner process
-    ipc_host: str = field(default_factory=lambda: _env("IPC_HOST", "127.0.0.1"))
-    ipc_port: int = field(default_factory=lambda: int(_env("IPC_PORT", "6000")))
+    # IPC channel between the REST service and the SSH executor (runner): a Unix domain socket
+    ipc_socket: str = field(default_factory=lambda: _env("IPC_SOCKET", "./data/runner.sock"))
     ipc_authkey: bytes = field(default_factory=lambda: _env("IPC_AUTHKEY", "dev-ipc-key").encode())
+
+    # Public base URLs of the two REST services (used in Location headers and cross-service links)
+    manager_url: str = field(default_factory=lambda: _env("MANAGER_URL", "http://localhost:8000/api/manager").rstrip("/"))
+    job_status_url: str = field(default_factory=lambda: _env("JOB_STATUS_URL", "http://localhost:8001/api/jobs").rstrip("/"))
 
     # Identity service (Lab 2, gRPC): validates the bearer tokens
     idm_grpc_addr: str = field(default_factory=lambda: _env("IDM_GRPC_ADDR", "localhost:50051"))
@@ -34,10 +40,10 @@ class Settings:
     ssh_accept_unknown_hosts: bool = field(default_factory=lambda: _env("SSH_ACCEPT_UNKNOWN_HOSTS", "0") == "1")
     ssh_timeout: int = field(default_factory=lambda: int(_env("SSH_TIMEOUT", "10")))
     script_timeout: int = field(default_factory=lambda: int(_env("SCRIPT_TIMEOUT", "300")))
-    # Job Status Service: WebSocket notifications
+    # Job Status Service: WebSocket notifications (sessions are kept in the service's memory)
     ws_poll_interval: float = field(default_factory=lambda: float(_env("WS_POLL_INTERVAL", "2")))
     ws_session_ttl: int = field(default_factory=lambda: int(_env("WS_SESSION_TTL", "60")))
-    # Optional webhook of the Notification service, called when an execution finishes
+    # Optional webhook of the Notification service, called when a task finishes
     notify_url: str = field(default_factory=lambda: _env("NOTIFY_URL", ""))
 
 

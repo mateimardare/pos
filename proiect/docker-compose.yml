@@ -1,10 +1,22 @@
-# Full stack: secured MongoDB, REST service, script runner (IPC), two simulated stations.
+# Full stack: secured MongoDB (replica set), Identity service (gRPC) + MariaDB, Job Management REST
+# service, Job Status Service, SSH executor (runner, Unix socket IPC), two simulated stations.
 #   ./tools/gen_keys.sh && cp .env.example .env && docker compose up --build
 services:
   mongo:
     image: mongo:7
     restart: unless-stopped
-    command: ["--auth"]
+    # Single-node replica set: multi-document transactions (user assignments) need one.
+    # With --auth, replica set members authenticate with a keyFile; it is generated at each start
+    # (there is only one member), owned by the mongodb user with mode 400 as mongod requires.
+    entrypoint:
+      - bash
+      - -c
+      - >-
+        head -c 756 /dev/urandom | base64 > /tmp/mongo-keyfile &&
+        chmod 400 /tmp/mongo-keyfile && chown mongodb:mongodb /tmp/mongo-keyfile &&
+        exec docker-entrypoint.sh "$$@"
+      - --
+    command: ["mongod", "--auth", "--replSet", "rs0", "--keyFile", "/tmp/mongo-keyfile", "--bind_ip_all"]
     env_file: .env
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
@@ -12,6 +24,20 @@ services:
     volumes:
       - mongo-data:/data/db
       - ./deploy/mongo-init:/docker-entrypoint-initdb.d:ro
+    # Initiates the replica set on the first check; healthy once this node is the writable primary,
+    # so the services below start only when the database really accepts writes.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet -u "$$MONGO_INITDB_ROOT_USERNAME" -p "$$MONGO_INITDB_ROOT_PASSWORD"
+          --authenticationDatabase admin --eval
+          'try { rs.status() } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "mongo:27017"}]}) }
+          print(db.hello().isWritablePrimary)' | grep -q true
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
     networks: [backend]
 
   # Identity service (gRPC, as in Lab 2): issues tokens (Login) and validates them (ValidateToken)
@@ -47,35 +73,57 @@ services:
     ports: ["127.0.0.1:50051:50051"]     # so tools/mint_token.py can log in from the host
     networks: [backend]
 
+  # Job Management REST service (computers, clusters, scripts, users, task launch)
   api:
     build: .
-    depends_on: [mongo, runner, idm]
+    depends_on:
+      mongo: {condition: service_healthy}
+      runner: {condition: service_started}
+      idm: {condition: service_started}
     environment: &svc-env
-      IPC_AUTHKEY: ${IPC_AUTHKEY}
-      MONGO_URI: mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_APP_DB}?authSource=${MONGO_APP_DB}
+      MONGO_URI: mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_APP_DB}?authSource=${MONGO_APP_DB}&replicaSet=rs0
       MONGO_DB: ${MONGO_APP_DB}
-      SCRIPTS_DIR: /data/scripts
-      IPC_HOST: runner
-      IPC_PORT: "6000"
       IDM_GRPC_ADDR: idm:50051
+      SCRIPTS_DIR: /data/scripts
+      IPC_SOCKET: /run/ipc/runner.sock    # Unix domain socket to the SSH executor
+      IPC_AUTHKEY: ${IPC_AUTHKEY}
+      MANAGER_URL: ${MANAGER_URL:-http://localhost:8000/api/manager}
+      JOB_STATUS_URL: ${JOB_STATUS_URL:-http://localhost:8001/api/jobs}
     ports: ["8000:8000"]
-    volumes: [scripts:/data/scripts]
+    volumes: [scripts:/data/scripts, ipc:/run/ipc]
     networks: [backend]
 
+  # RESTful Job Status Service (task history + WebSocket notifications): a separate container
+  job-status:
+    build: .
+    command: ["uvicorn", "app.job_status:app", "--host", "0.0.0.0", "--port", "8001"]
+    depends_on:
+      mongo: {condition: service_healthy}
+      idm: {condition: service_started}
+    environment:
+      MONGO_URI: mongodb://${MONGO_APP_USER}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_APP_DB}?authSource=${MONGO_APP_DB}&replicaSet=rs0
+      MONGO_DB: ${MONGO_APP_DB}
+      IDM_GRPC_ADDR: idm:50051
+      MANAGER_URL: ${MANAGER_URL:-http://localhost:8000/api/manager}
+      JOB_STATUS_URL: ${JOB_STATUS_URL:-http://localhost:8001/api/jobs}
+    ports: ["8001:8001"]
+    networks: [backend]
+
+  # SSH executor: receives task ids from `api` over the Unix socket in the shared `ipc` volume
   runner:
     build: .
     command: ["python", "-m", "app.ipc.runner"]
-    depends_on: [mongo]
+    depends_on:
+      mongo: {condition: service_healthy}
     user: "0"   # must read the mounted private key whatever its host owner is
     environment:
       <<: *svc-env
-      IPC_HOST: 0.0.0.0            # reachable only on the internal 'backend' network
       RUNNER_MODE: ssh               # 'dry-run' to test without stations
       NOTIFY_URL: ${NOTIFY_URL:-}
       SSH_KEY_PATH: /run/secrets/ssh_key
       SSH_ACCEPT_UNKNOWN_HOSTS: "1"  # stations generate host keys at start-up (lab setting)
     secrets: [ssh_key]
-    volumes: [scripts:/data/scripts:ro]
+    volumes: [scripts:/data/scripts:ro, ipc:/run/ipc]
     networks: [backend, stations]
 
   station-01: &station
@@ -98,6 +146,7 @@ volumes:
   idm-data:
   mongo-data:
   scripts:
+  ipc:          # only the IPC socket; mounted by api and runner
 
 networks:
   backend:

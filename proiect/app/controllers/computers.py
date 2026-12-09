@@ -5,11 +5,12 @@ from fastapi import APIRouter, Depends, Query, Response, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo.errors import DuplicateKeyError
 
-from .. import views
+from .. import assignments, views
+from ..assignments import ID_USER_GRPC
 from ..common import (BASE, PageParams, conflict, flag, not_found, now, oid_or_404, oid_or_422,
                       require_json, unprocessable)
-from ..db import get_db
-from ..schemas import ComputerIn, ComputerPatch, ComputerScriptLink
+from ..db import get_db, transaction
+from ..schemas import ComputerIn, ComputerPatch, ScriptLink, UserAssignment
 from ..scope import assigned_computer_ids, computer_filter
 from ..security import Principal, admin_only, any_user
 
@@ -39,8 +40,8 @@ async def _load_visible(db, principal: Principal, computer_id: str) -> dict:
 
 
 async def _represent(db, doc, principal):
-    clusters = await _clusters_of(db, [doc["_id"]])
-    return views.computer(doc, principal, clusters[doc["_id"]])
+    clusters, users = await _clusters_of(db, [doc["_id"]]), await assignments.users_of(db, [doc])
+    return views.computer(doc, principal, clusters[doc["_id"]], users[doc["_id"]])
 
 
 @router.get("", summary="List computers (maintainers: only assigned ones)")
@@ -55,8 +56,8 @@ async def list_computers(
         flt["status"] = status_
     total = await db.computers.count_documents(flt)
     docs = await db.computers.find(flt).sort("hostname", 1).skip(pg.skip).limit(pg.items_per_page).to_list(None)
-    clusters = await _clusters_of(db, [d["_id"] for d in docs])
-    items = [views.computer(d, principal, clusters[d["_id"]]) for d in docs]
+    clusters, users = await _clusters_of(db, [d["_id"] for d in docs]), await assignments.users_of(db, docs)
+    items = [views.computer(d, principal, clusters[d["_id"]], users[d["_id"]]) for d in docs]
     extra = {"create": views.link(COLL, "POST")} if principal.is_admin else None
     return views.collection("computers", items, href=COLL, parent=BASE, page=pg.page,
                             items_per_page=pg.items_per_page, total=total,
@@ -69,7 +70,7 @@ async def create_computer(body: ComputerIn, response: Response,
                           principal: Principal = Depends(admin_only),
                           db: AsyncIOMotorDatabase = Depends(get_db)):
     doc = {**body.model_dump(mode="json"), "status": "unknown", "last_seen": None,
-           "scripts": [], "created_at": now(), "updated_at": now()}
+           "scripts": [], "id_users": [], "created_at": now(), "updated_at": now()}
     try:
         res = await db.computers.insert_one(doc)
     except DuplicateKeyError:
@@ -96,7 +97,8 @@ async def put_computer(computer_id: str, body: ComputerIn, response: Response,
         res = await db.computers.update_one(
             {"_id": oid},
             {"$set": {**body.model_dump(mode="json"), "updated_at": now()},
-             "$setOnInsert": {"status": "unknown", "last_seen": None, "scripts": [], "created_at": now()}},
+             "$setOnInsert": {"status": "unknown", "last_seen": None, "scripts": [], "id_users": [],
+                              "created_at": now()}},
             upsert=True)
     except DuplicateKeyError:
         raise conflict(f"A computer with hostname '{body.hostname}' already exists")
@@ -131,20 +133,22 @@ async def patch_computer(computer_id: str, body: ComputerPatch,
 async def delete_computer(computer_id: str, principal: Principal = Depends(admin_only),
                           db: AsyncIOMotorDatabase = Depends(get_db)):
     oid = oid_or_404(computer_id, "Computer")
-    res = await db.computers.delete_one({"_id": oid})
-    if res.deleted_count == 0:
-        raise not_found("Computer")
-    await db.clusters.update_many({"computer_ids": oid}, {"$pull": {"computer_ids": oid}})
+    async with transaction(db) as s:
+        res = await db.computers.delete_one({"_id": oid}, session=s)
+        if res.deleted_count == 0:
+            raise not_found("Computer")
+        await db.clusters.update_many({"computer_ids": oid}, {"$pull": {"computer_ids": oid}}, session=s)
+        await assignments.forget(db, "computers", oid, s)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ------------------------------------------------------------ navigation: computer <-> scripts
 @router.get("/{computer_id}/scripts", summary="Scripts available on a computer",
-            description="`?isActive=true|false` filters; `?verbose` adds names and storage paths.")
+            description="`?is_active=true|false` filters; `?verbose` adds names and storage paths.")
 async def list_computer_scripts(
     computer_id: str,
     pg: PageParams = Depends(),
-    is_active: Optional[bool] = Query(None, alias="isActive"),
+    is_active: Optional[bool] = Query(None, description="only active (true) / inactive (false) scripts"),
     verbose: Optional[str] = Query(None, description="presence flag: ?verbose"),
     principal: Principal = Depends(any_user),
     db: AsyncIOMotorDatabase = Depends(get_db),
@@ -164,8 +168,16 @@ async def list_computer_scripts(
     href = f"{COLL}/{computer_id}/scripts"
     return views.collection("scripts", items, href=href, parent=f"{COLL}/{computer_id}",
                             page=pg.page, items_per_page=pg.items_per_page, total=total,
-                            query={"isActive": None if is_active is None else str(is_active).lower(),
+                            query={"is_active": None if is_active is None else str(is_active).lower(),
                                    "verbose": "true" if is_verbose else None})
+
+
+async def _reject_if_cluster_member(db, cid) -> None:
+    """Scripts of a cluster's computers are changed only at cluster level (Lab 3) -> 409."""
+    cluster = await db.clusters.find_one({"computer_ids": cid}, {"name": 1})
+    if cluster is not None:
+        raise conflict(f"The computer belongs to cluster '{cluster['name']}': change its scripts through "
+                       f"{BASE}/clusters/{cluster['_id']}/scripts")
 
 
 def _find_entry(doc: dict, sid) -> Optional[dict]:
@@ -185,15 +197,19 @@ async def get_computer_script(computer_id: str, script_id: str,
 
 
 @router.put("/{computer_id}/scripts/{script_id}", dependencies=[Depends(require_json)],
-            responses={201: {"description": "Attached"}, 204: {"description": "Updated"}},
-            summary="Make a script available on a computer / toggle isActive (admin)")
-async def put_computer_script(computer_id: str, script_id: str, body: ComputerScriptLink,
+            responses={201: {"description": "Attached"}, 204: {"description": "Updated"},
+                       409: {"description": "The computer belongs to a cluster"}},
+            summary="Make a script available on a computer / toggle is_active (admin)")
+async def put_computer_script(computer_id: str, script_id: str, body: ScriptLink,
                               response: Response, principal: Principal = Depends(admin_only),
                               db: AsyncIOMotorDatabase = Depends(get_db)):
     cid = oid_or_404(computer_id, "Computer")
     sid = oid_or_404(script_id, "Script")
+    if await db.computers.count_documents({"_id": cid}) == 0:
+        raise not_found("Computer")
     if await db.scripts.count_documents({"_id": sid}) == 0:
         raise not_found("Script")
+    await _reject_if_cluster_member(db, cid)
     res = await db.computers.update_one({"_id": cid, "scripts.script_id": sid},
                                         {"$set": {"scripts.$.is_active": body.is_active}})
     if res.matched_count:
@@ -208,14 +224,41 @@ async def put_computer_script(computer_id: str, script_id: str, body: ComputerSc
 
 
 @router.delete("/{computer_id}/scripts/{script_id}", status_code=status.HTTP_204_NO_CONTENT,
+               responses={409: {"description": "The computer belongs to a cluster"}},
                summary="Detach a script from a computer (admin)")
 async def delete_computer_script(computer_id: str, script_id: str,
                                  principal: Principal = Depends(admin_only),
                                  db: AsyncIOMotorDatabase = Depends(get_db)):
     cid = oid_or_404(computer_id, "Computer")
     sid = oid_or_404(script_id, "Script")
+    await _reject_if_cluster_member(db, cid)
     res = await db.computers.update_one({"_id": cid, "scripts.script_id": sid},
                                         {"$pull": {"scripts": {"script_id": sid}}})
     if res.matched_count == 0:
         raise not_found("Script association")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ------------------------------------------------------------ computer <-> users (FR-CLUST-05)
+@router.put("/{computer_id}/users/{id_user_grpc}", dependencies=[Depends(require_json)],
+            responses={201: {"description": "Assigned"}, 204: {"description": "Already assigned"}},
+            summary="Assign a maintainer (uid from the Identity service) to a computer (admin)")
+async def assign_user(computer_id: str, body: UserAssignment, response: Response,
+                      id_user_grpc: str = ID_USER_GRPC, principal: Principal = Depends(admin_only),
+                      db: AsyncIOMotorDatabase = Depends(get_db)):
+    oid = oid_or_404(computer_id, "Computer")
+    user_id, created = await assignments.assign(db, "computers", oid, id_user_grpc, body.username)
+    if not created:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.status_code = status.HTTP_201_CREATED
+    response.headers["Location"] = f"{BASE}/users/{user_id}"
+    return await _represent(db, await db.computers.find_one({"_id": oid}), principal)
+
+
+@router.delete("/{computer_id}/users/{id_user_grpc}", status_code=status.HTTP_204_NO_CONTENT,
+               summary="Revoke a maintainer's assignment to a computer (admin)")
+async def unassign_user(computer_id: str, id_user_grpc: str = ID_USER_GRPC,
+                        principal: Principal = Depends(admin_only),
+                        db: AsyncIOMotorDatabase = Depends(get_db)):
+    await assignments.unassign(db, "computers", oid_or_404(computer_id, "Computer"), id_user_grpc)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

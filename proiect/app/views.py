@@ -1,13 +1,15 @@
 """View layer: resource representations (output DTOs) with HATEOAS links.
 
 Every representation carries at least `self` and `parent`. Extra links depend on the
-caller's role and on the resource state (e.g. a script without uploaded content 
-offers no `executions` link).
+caller's role and on the resource state (e.g. a script without uploaded content
+offers no `run` link). Links to the other service (Job Management <-> Job Status) are absolute,
+built from MANAGER_URL / JOB_STATUS_URL.
 """
 from typing import Any, Iterable, Optional
 from urllib.parse import urlencode
 
-from .common import BASE
+from .common import BASE, JOBS_BASE
+from .config import settings
 from .security import Principal, Role
 
 
@@ -49,20 +51,30 @@ def collection(name: str, items: list[dict], *, href: str, parent: str, page: in
 
 
 # ---------------------------------------------------------------- computers
-def computer(doc: dict, principal: Principal, clusters: Iterable[dict] = ()) -> dict:
+def _user_refs(users: Iterable[dict]) -> list[dict]:
+    """DTO aggregation: the maintainers assigned to a computer / cluster."""
+    return [{"id": str(u["_id"]), "id_user_grpc": u.get("id_user_grpc"), "username": u.get("username"),
+             "_links": {"self": link(f"{BASE}/users/{u['_id']}")}} for u in users]
+
+
+def computer(doc: dict, principal: Principal, clusters: Iterable[dict] = (), users: Iterable[dict] = ()) -> dict:
+    clusters = list(clusters)
     cid = str(doc["_id"])
     self_href = f"{BASE}/computers/{cid}"
     links = {
         "self": link(self_href),
         "parent": link(f"{BASE}/computers"),
         "scripts": link(f"{self_href}/scripts"),
-        "active-scripts": link(f"{self_href}/scripts?isActive=true"),
+        "active-scripts": link(f"{self_href}/scripts?is_active=true"),
     }
     if principal.is_admin:
         links["replace"] = link(self_href, "PUT")
         links["update"] = link(self_href, "PATCH")
         links["delete"] = link(self_href, "DELETE")
-        links["attach-script"] = link(f"{self_href}/scripts/{{scriptId}}", "PUT", templated=True)
+        links["assign-user"] = link(f"{self_href}/users/{{id_user_grpc}}", "PUT", templated=True,
+                                    body={"username": "..."})
+        if not clusters:   # scripts of a cluster member are managed at cluster level
+            links["attach-script"] = link(f"{self_href}/scripts/{{scriptId}}", "PUT", templated=True)
     return {
         "id": cid,
         "hostname": doc["hostname"],
@@ -76,11 +88,15 @@ def computer(doc: dict, principal: Principal, clusters: Iterable[dict] = ()) -> 
         # DTO aggregation: the subgroups this station belongs to
         "clusters": [{"id": str(c["_id"]), "name": c["name"],
                       "_links": {"self": link(f"{BASE}/clusters/{c['_id']}")}} for c in clusters],
+        "users": _user_refs(users),
         "_links": links,
     }
 
 
-def computer_script(computer_id: str, entry: dict, script: Optional[dict], verbose: bool) -> dict:
+def computer_script(computer_id: str, entry: dict, script: Optional[dict], verbose: bool,
+                    kind: str = "computers") -> dict:
+    """One script attached to a computer (or, with kind='clusters', to a cluster)."""
+    owner = f"{BASE}/{kind}/{computer_id}"
     sid = str(entry["script_id"])
     rep: dict[str, Any] = {"script_id": sid, "is_active": entry.get("is_active", True)}
     if verbose and script is not None:
@@ -94,41 +110,63 @@ def computer_script(computer_id: str, entry: dict, script: Optional[dict], verbo
             "marked_for_deletion": script.get("marked_for_deletion", False),
         })
     rep["_links"] = {
-        "self": link(f"{BASE}/computers/{computer_id}/scripts/{sid}"),
-        "parent": link(f"{BASE}/computers/{computer_id}/scripts"),
+        "self": link(f"{owner}/scripts/{sid}"),
+        "parent": link(f"{owner}/scripts"),
         "script": link(f"{BASE}/scripts/{sid}"),
-        "computer": link(f"{BASE}/computers/{computer_id}"),
+        kind[:-1]: link(owner),
     }
     return rep
 
 
 # ---------------------------------------------------------------- clusters
-def cluster(doc: dict, principal: Principal, computers: Iterable[dict] = ()) -> dict:
+def cluster(doc: dict, principal: Principal, computers: Iterable[dict] = (), users: Iterable[dict] = ()) -> dict:
     cid = str(doc["_id"])
     self_href = f"{BASE}/clusters/{cid}"
     links = {
         "self": link(self_href),
         "parent": link(f"{BASE}/clusters"),
         "computers": link(f"{self_href}/computers"),
+        "scripts": link(f"{self_href}/scripts"),
     }
     if principal.role == Role.MAINTAINER:
-        links["run-script"] = link(f"{BASE}/scripts/{{scriptId}}/executions", "POST", templated=True,
-                                   body={"cluster_id": cid})
+        links["run-script"] = link(f"{BASE}/tasks", "POST", body={"id_script": "{scriptId}", "cluster_id": cid})
     if principal.is_admin:
         links["replace"] = link(self_href, "PUT")
         links["update"] = link(self_href, "PATCH")
         links["delete"] = link(self_href, "DELETE")
         links["add-computer"] = link(f"{self_href}/computers/{{computerId}}", "PUT", templated=True)
-        links["assign-maintainer"] = link(f"{self_href}/maintainers/{{username}}", "PUT", templated=True)
+        links["attach-script"] = link(f"{self_href}/scripts/{{scriptId}}", "PUT", templated=True)
+        links["assign-user"] = link(f"{self_href}/users/{{id_user_grpc}}", "PUT", templated=True,
+                                    body={"username": "..."})
     return {
         "id": cid,
         "name": doc["name"],
         "description": doc.get("description"),
-        "maintainers": doc.get("maintainers", []),
+        "scripts": [{"script_id": str(e["script_id"]), "is_active": e.get("is_active", True)}
+                    for e in doc.get("scripts", [])],
+        "users": _user_refs(users),
         "computers": [{"id": str(c["_id"]), "hostname": c["hostname"],
                        "status": c.get("status", "unknown"),
                        "_links": {"self": link(f"{BASE}/computers/{c['_id']}")}} for c in computers],
         "_links": links,
+    }
+
+
+# ---------------------------------------------------------------- users
+def user(doc: dict, computers: Iterable[dict] = (), clusters: Iterable[dict] = ()) -> dict:
+    """A maintainer known to this service, with the computers / clusters assigned to them."""
+    uid = str(doc["_id"])
+    return {
+        "id": uid,
+        "id_user_grpc": doc.get("id_user_grpc"),
+        "username": doc.get("username"),
+        "role": doc.get("role", "maintainer"),
+        "id_comp_clust": [{"id": str(e["id"]), "type": e["type"]} for e in doc.get("id_comp_clust", [])],
+        "computers": [{"id": str(c["_id"]), "hostname": c["hostname"],
+                       "_links": {"self": link(f"{BASE}/computers/{c['_id']}")}} for c in computers],
+        "clusters": [{"id": str(c["_id"]), "name": c["name"],
+                      "_links": {"self": link(f"{BASE}/clusters/{c['_id']}")}} for c in clusters],
+        "_links": {"self": link(f"{BASE}/users/{uid}"), "parent": link(f"{BASE}/users")},
     }
 
 
@@ -139,7 +177,7 @@ def script(doc: dict, principal: Principal) -> dict:
     has_content = bool(doc.get("storage_path"))
     marked = doc.get("marked_for_deletion", False)
     links = {"self": link(self_href), "parent": link(f"{BASE}/scripts"),
-             "executions": link(f"{self_href}/executions")}
+             "tasks": link(f"{settings.job_status_url}/tasks?scriptId={sid}")}
     if has_content:
         links["content"] = link(f"{self_href}/content")
     if principal.is_admin:
@@ -149,7 +187,7 @@ def script(doc: dict, principal: Principal) -> dict:
         links["upload-content"] = link(f"{self_href}/content", "PUT")
     else:
         if has_content and not marked:
-            links["run"] = link(f"{self_href}/executions", "POST")
+            links["run"] = link(f"{BASE}/tasks", "POST", body={"id_script": sid})
         if not marked:
             links["mark-for-deletion"] = link(self_href, "PATCH", body={"marked_for_deletion": True})
     return {
@@ -169,53 +207,17 @@ def script(doc: dict, principal: Principal) -> dict:
     }
 
 
-# ---------------------------------------------------------------- executions
-def execution(doc: dict) -> dict:
-    eid = str(doc["_id"])
-    target = doc.get("target", {})
-    links = {
-        "self": link(f"{BASE}/executions/{eid}"),
-        "parent": link(f"{BASE}/executions"),
-        "script": link(f"{BASE}/scripts/{doc['script_id']}"),
-    }
-    if target.get("type") == "computer":
-        links["target"] = link(f"{BASE}/computers/{target['id']}")
-    elif target.get("type") == "cluster":
-        links["target"] = link(f"{BASE}/clusters/{target['id']}")
-    return {
-        "id": eid,
-        "script_id": str(doc["script_id"]),
-        "script_name": doc.get("script_name"),
-        "target": target,
-        "arguments": doc.get("arguments", []),
-        "requested_by": doc.get("requested_by"),
-        "status": doc["status"],
-        "error": doc.get("error"),
-        "created_at": _iso(doc.get("created_at")),
-        "started_at": _iso(doc.get("started_at")),
-        "finished_at": _iso(doc.get("finished_at")),
-        "results": [{
-            "computer_id": str(r["computer_id"]),
-            "hostname": r.get("hostname"),
-            "status": r.get("status"),
-            "exit_code": r.get("exit_code"),
-            "stdout": r.get("stdout"),
-            "stderr": r.get("stderr"),
-            "started_at": _iso(r.get("started_at")),
-            "finished_at": _iso(r.get("finished_at")),
-            "_links": {"computer": link(f"{BASE}/computers/{r['computer_id']}")},
-        } for r in doc.get("results", [])],
-        "_links": links,
-    }
-
-
 # ---------------------------------------------------------------- task history
 def task(doc: dict, username: Optional[str], script_name: Optional[str], target_name: Optional[str] = None,
-         with_results: bool = False, hostnames: Optional[dict] = None) -> dict:
-    """A task of the history (lab 4, Table 1). `results` only in the single-task representation."""
+         with_results: bool = False, hostnames: Optional[dict] = None, jobs_base: str = JOBS_BASE) -> dict:
+    """A task (lab 4, Table 1). `results` only in the single-task representation.
+
+    self/parent point into the Job Status Service (relative there; the Job Management service passes
+    jobs_base=JOB_STATUS_URL); script/target/computer links point into the Job Management service."""
     tid = str(doc["_id"])
     tgt = doc["target"]
-    tgt_href = f"{BASE}/{'clusters' if tgt['type'] == 'cluster' else 'computers'}/{tgt['id']}"
+    mgr = settings.manager_url
+    tgt_href = f"{mgr}/{'clusters' if tgt['type'] == 'cluster' else 'computers'}/{tgt['id']}"
     out = {
         "id": tid,                                      # the job id
         "id_user": str(doc["id_user"]),
@@ -228,9 +230,9 @@ def task(doc: dict, username: Optional[str], script_name: Optional[str], target_
         "status": doc.get("status"),                    # succeeded | failed | partial, once finished
         "notification": doc.get("notification"),
         "_links": {
-            "self": link(f"{BASE}/history/{tid}"),
-            "parent": link(f"{BASE}/history"),
-            "script": link(f"{BASE}/scripts/{doc['id_script']}"),
+            "self": link(f"{jobs_base}/tasks/{tid}"),
+            "parent": link(f"{jobs_base}/tasks"),
+            "script": link(f"{mgr}/scripts/{doc['id_script']}"),
             "target": link(tgt_href),
         },
     }
@@ -239,7 +241,7 @@ def task(doc: dict, username: Optional[str], script_name: Optional[str], target_
         out["results"] = [{"id_comp": str(r["id_comp"]), "computer": hostnames.get(r["id_comp"]),
                            "exit_code": r.get("exit_code"), "stdout": r.get("stdout", ""),
                            "stderr": r.get("stderr", ""), "finished_at": _iso(r.get("finished_at")),
-                           "_links": {"computer": link(f"{BASE}/computers/{r['id_comp']}")}}
+                           "_links": {"computer": link(f"{mgr}/computers/{r['id_comp']}")}}
                           for r in doc["results"]]
     return out
 

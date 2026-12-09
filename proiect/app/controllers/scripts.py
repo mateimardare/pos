@@ -15,7 +15,7 @@ from .. import views
 from ..common import (BASE, PageParams, conflict, not_found, now, oid_or_404, oid_or_422,
                       require_json, unprocessable)
 from ..config import settings
-from ..db import get_db
+from ..db import get_db, transaction
 from ..schemas import ScriptIn, ScriptPatch
 from ..security import Principal, admin_only, any_user
 
@@ -131,9 +131,11 @@ async def patch_script(script_id: str, body: ScriptPatch, principal: Principal =
 async def delete_script(script_id: str, principal: Principal = Depends(admin_only),
                         db: AsyncIOMotorDatabase = Depends(get_db)):
     doc = await _load(db, script_id)
-    await db.scripts.delete_one({"_id": doc["_id"]})
-    await db.computers.update_many({"scripts.script_id": doc["_id"]},
-                                   {"$pull": {"scripts": {"script_id": doc["_id"]}}})
+    async with transaction(db) as s:
+        await db.scripts.delete_one({"_id": doc["_id"]}, session=s)
+        for coll in (db.computers, db.clusters):     # detach it everywhere
+            await coll.update_many({"scripts.script_id": doc["_id"]},
+                                   {"$pull": {"scripts": {"script_id": doc["_id"]}}}, session=s)
     if doc.get("storage_path"):
         Path(doc["storage_path"]).unlink(missing_ok=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
